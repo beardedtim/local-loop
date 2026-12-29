@@ -15,16 +15,16 @@ For each epic in `<app-dir>/.tickets/<epic-slug>/` (`EPIC.md` + multiple `blocke
 
 ```mermaid
 flowchart TD
-    Start["local-loop run (--app & --spec)"] --> EpicSbx
+    Start["local-loop run (--app & --spec)"]:::cli --> EpicSbx
 
     subgraph EpicSbx["Persistent Epic Sandbox (sbx --clone app-dir; Blind Judge --spec folder unmounted)"]
-        Coord["Epic Orchestrator (agy, persistent conversation_id)"]
-        Refiner["ticket-refiner (read-only: app .docs/* + app .specs/*)"]
-        Impl["ticket-implementer (isolated branch/worktree)"]
-        AdvRev["adversarial-reviewer (fresh read-only: behavior & TESTING_GUIDELINES)"]
-        ArchRev["architecture-reviewer (fresh read-only: ARCHITECTURE, ADRs, GLOSSARY, CODING_GUIDELINES)"]
-        ReviewsOK{"Both reviewers approved?"}
-        MoreWaves{"More ticket waves?"}
+        Coord["Epic Orchestrator (agy, persistent conversation_id)"]:::coord
+        Refiner["ticket-refiner (read-only: app .docs/* + app .specs/*)"]:::refine
+        Impl["ticket-implementer (isolated branch/worktree)"]:::impl
+        AdvRev["adversarial-reviewer (fresh read-only: behavior & TESTING_GUIDELINES)"]:::review
+        ArchRev["architecture-reviewer (fresh read-only: ARCHITECTURE, ADRs, GLOSSARY, CODING_GUIDELINES)"]:::review
+        ReviewsOK{"Both reviewers approved?"}:::gate
+        MoreWaves{"More ticket waves?"}:::gate
 
         Coord --> Refiner
         Refiner --> Impl
@@ -37,20 +37,34 @@ flowchart TD
         MoreWaves -- "Yes" --> Refiner
     end
 
-    MoreWaves -- "No" --> Gate{"Host deterministic gateCommand passes?"}
+    MoreWaves -- "No" --> Gate{"Host deterministic gateCommand passes?"}:::gate
     Gate -- "No (resume coordinator)" --> Coord
     Gate -- "Yes (export git bundle)" --> JudgeSbx
 
     subgraph JudgeSbx["Disposable Blind Judge Sandbox (per outer attempt)"]
-        RootSrv["root: /root/candidate-app (chmod 0700) starts server & readyUrls"]
-        JudgeAgent["agent (uid 1000): Blind Judge --spec mounted at /workspace/spec (:ro), locked network, Playwright MCP"]
+        RootSrv["root: /root/candidate-app (chmod 0700) starts server & readyUrls"]:::judgeRoot
+        JudgeAgent["agent (uid 1000): Blind Judge --spec mounted at /workspace/spec (:ro), locked network, Playwright MCP"]:::judgeAgent
         RootSrv -- "http://127.0.0.1:port" --> JudgeAgent
     end
 
-    JudgeAgent --> Airlock["Host Airlock Redactor: verify verbatim @hint-* & strip to {satisfaction, hints}"]
-    Airlock --> Passed{"satisfaction >= passingScore?"}
+    JudgeAgent --> Airlock["Host Airlock Redactor: verify verbatim @hint-* & strip to {satisfaction, hints}"]:::airlock
+    Airlock --> Passed{"satisfaction >= passingScore?"}:::gate
     Passed -- "No (write ONLY judge-feedback.json & resume)" --> Coord
-    Passed -- "Yes" --> Land["Mark EPIC.md status: done & land branch into app-dir"]
+    Passed -- "Yes" --> Land["Mark EPIC.md status: done & land branch into app-dir"]:::done
+
+    classDef cli fill:#1e3a5f,stroke:#60a5fa,stroke-width:2px,color:#f8fafc
+    classDef coord fill:#312e81,stroke:#818cf8,stroke-width:2px,color:#f8fafc
+    classDef refine fill:#134e4a,stroke:#2dd4bf,stroke-width:2px,color:#f0fdfa
+    classDef impl fill:#065f46,stroke:#34d399,stroke-width:2px,color:#ecfdf5
+    classDef review fill:#4c1d95,stroke:#a78bfa,stroke-width:2px,color:#f5f3ff
+    classDef gate fill:#78350f,stroke:#fbbf24,stroke-width:2px,color:#fef3c7
+    classDef judgeRoot fill:#7f1d1d,stroke:#f87171,stroke-width:2px,color:#fef2f2
+    classDef judgeAgent fill:#881337,stroke:#fb7185,stroke-width:2px,color:#fff1f2
+    classDef airlock fill:#164e63,stroke:#22d3ee,stroke-width:2px,color:#ecfeff
+    classDef done fill:#14532d,stroke:#4ade80,stroke-width:2px,color:#f0fdf4
+
+    style EpicSbx fill:#1e1b4b22,stroke:#818cf8,stroke-width:2px,stroke-dasharray:5 5
+    style JudgeSbx fill:#4c051922,stroke:#fb7185,stroke-width:2px,stroke-dasharray:5 5
 ```
 
 ---
