@@ -39,13 +39,17 @@ flowchart TD
 
     MoreWaves -- "No" --> Gate{"Host deterministic gateCommand passes?"}:::gate
     Gate -- "No (resume coordinator)" --> Coord
-    Gate -- "Yes (export git bundle)" --> JudgeSbx
+    Gate -- "Yes (export git bundle)" --> AppSbx
 
-    subgraph JudgeSbx["Disposable Blind Judge Sandbox (per outer attempt)"]
-        RootSrv["root: /root/candidate-app (chmod 0700) starts server & readyUrls"]:::judgeRoot
-        JudgeAgent["agent (uid 1000): Blind Judge --spec mounted at /workspace/spec (:ro), locked network, Playwright MCP"]:::judgeAgent
-        RootSrv -- "http://127.0.0.1:port" --> JudgeAgent
+    subgraph AppSbx["Disposable Candidate App Sandbox (per outer attempt, no --spec mount)"]
+        AppSrv["agent (non-root): --clone candidate-app, starts server & readyUrls, publishes port to host loopback"]:::appSrv
     end
+
+    subgraph JudgeSbx["Disposable Blind Judge Sandbox (per outer attempt, no app code)"]
+        JudgeAgent["agent (non-root): Blind Judge --spec mounted at /workspace/spec (:ro), locked network + published app port only, Playwright MCP"]:::judgeAgent
+    end
+
+    AppSrv -- "HTTP only (sbx port publish -> Judge local proxy)" --> JudgeAgent
 
     JudgeAgent --> Airlock["Host Airlock Redactor: verify verbatim @hint-* & strip to {satisfaction, hints}"]:::airlock
     Airlock --> Passed{"satisfaction >= passingScore?"}:::gate
@@ -58,12 +62,13 @@ flowchart TD
     classDef impl fill:#065f46,stroke:#34d399,stroke-width:2px,color:#ecfdf5
     classDef review fill:#4c1d95,stroke:#a78bfa,stroke-width:2px,color:#f5f3ff
     classDef gate fill:#78350f,stroke:#fbbf24,stroke-width:2px,color:#fef3c7
-    classDef judgeRoot fill:#7f1d1d,stroke:#f87171,stroke-width:2px,color:#fef2f2
+    classDef appSrv fill:#7f1d1d,stroke:#f87171,stroke-width:2px,color:#fef2f2
     classDef judgeAgent fill:#881337,stroke:#fb7185,stroke-width:2px,color:#fff1f2
     classDef airlock fill:#164e63,stroke:#22d3ee,stroke-width:2px,color:#ecfeff
     classDef done fill:#14532d,stroke:#4ade80,stroke-width:2px,color:#f0fdf4
 
     style EpicSbx fill:#1e1b4b22,stroke:#818cf8,stroke-width:2px,stroke-dasharray:5 5
+    style AppSbx fill:#7f1d1d22,stroke:#f87171,stroke-width:2px,stroke-dasharray:5 5
     style JudgeSbx fill:#4c051922,stroke:#fb7185,stroke-width:2px,stroke-dasharray:5 5
 ```
 

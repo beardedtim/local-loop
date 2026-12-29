@@ -26,7 +26,6 @@ import {
 } from "./prompts.mjs";
 import {
   assertDisjointDirectories,
-  createCandidateTarball,
   createHostProcessRunner,
   exportCandidateFromSandbox,
   landWinningCandidate,
@@ -49,29 +48,227 @@ function logStep(logger, message) {
   logger(`[local-loop] ${message}`);
 }
 
-function buildServerWaitScript(readyUrls, readyCommand, timeoutSeconds) {
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0"]);
+
+export function collectLoopbackServerPorts(serverConfig) {
+  const ports = [];
+  const seen = new Set();
+  const urls = [serverConfig.url, ...(serverConfig.readyUrls ?? [])];
+  for (let i = 0; i < urls.length; i += 1) {
+    const raw = urls[i];
+    let parsed;
+    try {
+      parsed = new URL(raw);
+    } catch (err) {
+      if (i === 0) {
+        throw new Error(`Invalid server.url "${raw}": ${err.message}`);
+      }
+      continue;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (!LOOPBACK_HOSTS.has(host)) {
+      if (i === 0) {
+        throw new Error(
+          `server.url "${raw}" must target a loopback address (127.0.0.1 or localhost) in sandboxed mode`,
+        );
+      }
+      continue;
+    }
+    const port = parsed.port
+      ? Number(parsed.port)
+      : parsed.protocol === "https:"
+        ? 443
+        : 80;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      if (i === 0) {
+        throw new Error(`Invalid port in server.url "${raw}"`);
+      }
+      continue;
+    }
+    if (!seen.has(port)) {
+      seen.add(port);
+      ports.push(port);
+    }
+  }
+  if (ports.length === 0) {
+    throw new Error(
+      `Could not determine any loopback server port from server.url "${serverConfig.url}"`,
+    );
+  }
+  return ports;
+}
+
+function buildAppServerAndBridgeScript(startCommand, targetPorts) {
+  const portsJson = JSON.stringify(targetPorts);
+  return [
+    "set -euo pipefail",
+    "rm -f /tmp/local-loop-server.pid /tmp/local-loop-server.log /tmp/local-loop-bridges.json /tmp/local-loop-bridges.json.tmp",
+    `setsid bash -c ${shellQuote(startCommand)} </dev/null >/tmp/local-loop-server.log 2>&1 &`,
+    "echo $! >/tmp/local-loop-server.pid",
+    "node <<'LOCAL_LOOP_BRIDGE_EOF'",
+    'const fs = require("node:fs");',
+    'const net = require("node:net");',
+    `const targetPorts = ${portsJson};`,
+    "const bridgeMap = {};",
+    "let remaining = targetPorts.length;",
+    "const servers = [];",
+    "for (const targetPort of targetPorts) {",
+    "  const srv = net.createServer((client) => {",
+    '    const upstream = net.connect(targetPort, "127.0.0.1");',
+    "    client.pipe(upstream);",
+    "    upstream.pipe(client);",
+    '    client.on("error", () => upstream.destroy());',
+    '    upstream.on("error", () => client.destroy());',
+    "  });",
+    '  srv.listen(0, "0.0.0.0", () => {',
+    "    bridgeMap[String(targetPort)] = srv.address().port;",
+    "    remaining -= 1;",
+    "    if (remaining === 0) {",
+    '      fs.writeFileSync("/tmp/local-loop-bridges.json.tmp", JSON.stringify(bridgeMap));',
+    '      fs.renameSync("/tmp/local-loop-bridges.json.tmp", "/tmp/local-loop-bridges.json");',
+    "    }",
+    "  });",
+    "  servers.push(srv);",
+    "}",
+    "function shutdown() {",
+    "  for (const s of servers) { try { s.close(); } catch {} }",
+    "  process.exit(0);",
+    "}",
+    'process.on("SIGTERM", shutdown);',
+    'process.on("SIGINT", shutdown);',
+    "LOCAL_LOOP_BRIDGE_EOF",
+  ].join("\n");
+}
+
+function buildAppWaitScript(readyUrls, readyCommand, timeoutSeconds) {
   const checks = [
+    "[ -f /tmp/local-loop-bridges.json ]",
     ...readyUrls.map((u) => `curl -fsS ${shellQuote(u)} >/dev/null 2>&1`),
     ...(readyCommand ? [`(${readyCommand}) >/dev/null 2>&1`] : []),
   ];
-  const condition = checks.length > 0 ? checks.join(" && ") : "true";
+  const condition = checks.join(" && ");
   const maxPolls = Math.max(1, Math.ceil(timeoutSeconds * 2));
   return [
     "set -euo pipefail",
     `for _ in $(seq 1 ${maxPolls}); do`,
-    `  if [ -f /root/server.pid ] && ! kill -0 "$(cat /root/server.pid)" 2>/dev/null; then`,
+    `  if [ -f /tmp/local-loop-server.pid ] && ! kill -0 "$(cat /tmp/local-loop-server.pid)" 2>/dev/null; then`,
     '    echo "App server exited prematurely:" >&2',
-    "    cat /root/server.log >&2 || true",
+    "    cat /tmp/local-loop-server.log >&2 || true",
     "    exit 23",
     "  fi",
     `  if ${condition}; then`,
+    "    cat /tmp/local-loop-bridges.json",
     "    exit 0",
     "  fi",
     "  sleep 0.5",
     "done",
     'echo "Timed out waiting for app server readiness:" >&2',
-    "cat /root/server.log >&2 || true",
+    "cat /tmp/local-loop-server.log >&2 || true",
     "exit 24",
+  ].join("\n");
+}
+
+function buildJudgeProxyScript(portMappings) {
+  const mappingsJson = JSON.stringify(portMappings);
+  return [
+    "set -euo pipefail",
+    "rm -f /tmp/local-loop-proxy.ready /tmp/local-loop-proxy.ready.tmp",
+    "node <<'LOCAL_LOOP_PROXY_EOF'",
+    'const fs = require("node:fs");',
+    'const http = require("node:http");',
+    `const mappings = ${mappingsJson};`,
+    'const proxyUrl = new URL(process.env.http_proxy || process.env.HTTP_PROXY || "http://gateway.docker.internal:3128");',
+    "const proxyHost = proxyUrl.hostname;",
+    "const proxyPort = Number(proxyUrl.port || 3128);",
+    "let remaining = mappings.length;",
+    "const servers = [];",
+    "function createReverseProxy(hostPort) {",
+    '  const targetOrigin = `http://host.docker.internal:${hostPort}`;',
+    "  const srv = http.createServer((req, res) => {",
+    "    const upstreamReq = http.request(",
+    "      {",
+    "        host: proxyHost,",
+    "        port: proxyPort,",
+    "        method: req.method,",
+    "        path: `${targetOrigin}${req.url}`,",
+    "        headers: { ...req.headers },",
+    "      },",
+    "      (upstreamRes) => {",
+    "        res.writeHead(upstreamRes.statusCode || 502, upstreamRes.headers);",
+    "        upstreamRes.pipe(res);",
+    "      },",
+    "    );",
+    '    upstreamReq.on("error", (err) => {',
+    "      if (!res.headersSent) {",
+    '        res.writeHead(502, { "content-type": "text/plain" });',
+    "      }",
+    "      res.end(`Judge proxy error: ${err.message}`);",
+    "    });",
+    "    req.pipe(upstreamReq);",
+    "  });",
+    '  srv.on("upgrade", (req, clientSocket, head) => {',
+    "    const upstreamReq = http.request({",
+    "      host: proxyHost,",
+    "      port: proxyPort,",
+    "      method: req.method,",
+    "      path: `${targetOrigin}${req.url}`,",
+    "      headers: { ...req.headers },",
+    "    });",
+    '    upstreamReq.on("upgrade", (upstreamRes, upstreamSocket, upstreamHead) => {',
+    "      const statusLine = `HTTP/1.1 ${upstreamRes.statusCode || 101} ${upstreamRes.statusMessage || \"Switching Protocols\"}\\r\\n`;",
+    "      const headerLines = Object.entries(upstreamRes.headers)",
+    "        .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(\", \") : v}`)",
+    '        .join("\\r\\n");',
+    '      clientSocket.write(`${statusLine}${headerLines}\\r\\n\\r\\n`);',
+    "      if (upstreamHead && upstreamHead.length > 0) clientSocket.write(upstreamHead);",
+    "      if (head && head.length > 0) upstreamSocket.write(head);",
+    "      upstreamSocket.pipe(clientSocket);",
+    "      clientSocket.pipe(upstreamSocket);",
+    '      upstreamSocket.on("error", () => clientSocket.destroy());',
+    '      clientSocket.on("error", () => upstreamSocket.destroy());',
+    "    });",
+    '    upstreamReq.on("error", () => clientSocket.destroy());',
+    "    upstreamReq.end();",
+    "  });",
+    "  return srv;",
+    "}",
+    "for (const { targetPort, hostPort } of mappings) {",
+    "  const srv4 = createReverseProxy(hostPort);",
+    '  srv4.listen(targetPort, "127.0.0.1", () => {',
+    "    remaining -= 1;",
+    "    if (remaining === 0) {",
+    '      fs.writeFileSync("/tmp/local-loop-proxy.ready.tmp", "ready\\n");',
+    '      fs.renameSync("/tmp/local-loop-proxy.ready.tmp", "/tmp/local-loop-proxy.ready");',
+    "    }",
+    "  });",
+    "  servers.push(srv4);",
+    "  const srv6 = createReverseProxy(hostPort);",
+    '  srv6.on("error", () => {});',
+    '  srv6.listen(targetPort, "::1");',
+    "  servers.push(srv6);",
+    "}",
+    "function shutdown() {",
+    "  for (const s of servers) { try { s.close(); } catch {} }",
+    "  process.exit(0);",
+    "}",
+    'process.on("SIGTERM", shutdown);',
+    'process.on("SIGINT", shutdown);',
+    "LOCAL_LOOP_PROXY_EOF",
+  ].join("\n");
+}
+
+function buildJudgeProxyWaitScript(serverUrl, timeoutSeconds = 20) {
+  const maxPolls = Math.max(1, Math.ceil(timeoutSeconds * 2));
+  return [
+    "set -euo pipefail",
+    `for _ in $(seq 1 ${maxPolls}); do`,
+    `  if [ -f /tmp/local-loop-proxy.ready ] && curl -sS --max-time 3 -o /dev/null ${shellQuote(serverUrl)} 2>/dev/null; then`,
+    "    exit 0",
+    "  fi",
+    "  sleep 0.5",
+    "done",
+    `echo "Timed out waiting for Judge proxy to reach ${serverUrl}" >&2`,
+    "exit 25",
   ].join("\n");
 }
 
@@ -128,7 +325,7 @@ function buildMarkEpicDoneScript(epicRelPath, epicId) {
   ].join("\n");
 }
 
-async function runBlindJudgeInSbx({
+export async function runBlindJudgeInSbx({
   sbx,
   runId,
   epicSlug,
@@ -147,63 +344,67 @@ async function runBlindJudgeInSbx({
 }) {
   const scratchDir = join(attemptDir, "judge-scratch");
   mkdirSync(scratchDir, { recursive: true });
-  const tarPath = createCandidateTarball(
-    candidateRepoDir,
-    join(attemptDir, "candidate-app.tar"),
-  );
+  const targetPorts = collectLoopbackServerPorts(appConfig.server);
 
-  const sbxName = sanitizeSandboxName(
+  const appSbxName = sanitizeSandboxName(
+    `ll-app-${epicSlug.slice(0, 18)}-${runId}-a${attempt}`,
+  );
+  const judgeSbxName = sanitizeSandboxName(
     `ll-judge-${epicSlug.slice(0, 18)}-${runId}-a${attempt}`,
   );
+
   logStep(
     logger,
-    `Blind Judge [${epicSlug}, attempt ${attempt}]: creating isolated Judge sandbox ${sbxName}...`,
+    `Blind Judge [${epicSlug}, attempt ${attempt}]: creating isolated App sandbox ${appSbxName} (non-root, no spec mount)...`,
   );
   sbx.createSandbox({
-    sandboxName: sbxName,
-    primaryWorkspace: scratchDir,
-    extraMounts: [{ source: specDir, target: "/workspace/spec", mode: "ro" }],
-    template: specConfig.sandbox.template ?? appConfig.sandbox.template,
-    clone: false,
+    sandboxName: appSbxName,
+    primaryWorkspace: candidateRepoDir,
+    extraMounts: [],
+    template: appConfig.sandbox.template,
+    clone: true,
     networkProfile: appConfig.sandbox.judgeServerNetwork,
+    env: appConfig.sandbox.env,
   });
 
-  try {
-    sbx.copyToSandbox(tarPath, sbxName, "/root/candidate.tar");
-    rmSync(tarPath, { force: true });
+  let appBridgeProc = null;
+  let judgeProxyProc = null;
+  let judgeSbxCreated = false;
 
-    const stageAndStartScript = [
-      "set -euo pipefail",
-      "chmod 0700 /root",
-      "rm -rf /root/candidate-app && mkdir -p /root/candidate-app && chmod 0700 /root/candidate-app",
-      "tar -xf /root/candidate.tar -C /root/candidate-app && rm -f /root/candidate.tar",
-      "cd /root/candidate-app",
-      appConfig.server.setupCommand ? appConfig.server.setupCommand : "true",
-      `setsid bash -c ${shellQuote(appConfig.server.startCommand)} </dev/null >/root/server.log 2>&1 &`,
-      "echo $! >/root/server.pid",
-    ].join("\n");
+  try {
+    if (appConfig.server.setupCommand) {
+      logStep(
+        logger,
+        `Blind Judge [${epicSlug}, attempt ${attempt}]: running server setupCommand in ${appSbxName}...`,
+      );
+      const setupRes = sbx.execInSandbox(
+        appSbxName,
+        appConfig.server.setupCommand,
+        { env: appConfig.server.env },
+      );
+      if (setupRes.status !== 0) {
+        throw new Error(
+          `Candidate server setupCommand failed in ${appSbxName}:\n${setupRes.stderr || setupRes.stdout}`,
+        );
+      }
+    }
 
     logStep(
       logger,
-      `Blind Judge [${epicSlug}, attempt ${attempt}]: starting candidate server in root-isolated /root/candidate-app...`,
+      `Blind Judge [${epicSlug}, attempt ${attempt}]: starting candidate server as non-root in ${appSbxName}...`,
     );
-    const startRes = sbx.execInSandbox(sbxName, stageAndStartScript, {
-      user: "root",
-      env: appConfig.server.env,
-    });
-    if (startRes.status !== 0) {
-      throw new Error(
-        `Candidate server setup/start failed in ${sbxName}:\n${startRes.stderr || startRes.stdout}`,
-      );
-    }
+    appBridgeProc = sbx.spawnInSandbox(
+      appSbxName,
+      buildAppServerAndBridgeScript(appConfig.server.startCommand, targetPorts),
+      { env: appConfig.server.env },
+    );
 
-    const waitScript = buildServerWaitScript(
+    const waitScript = buildAppWaitScript(
       appConfig.server.readyUrls,
       appConfig.server.readyCommand,
       appConfig.server.readyTimeoutSeconds,
     );
-    const waitRes = sbx.execInSandbox(sbxName, waitScript, {
-      user: "root",
+    const waitRes = sbx.execInSandbox(appSbxName, waitScript, {
       env: appConfig.server.env,
     });
     if (waitRes.status !== 0) {
@@ -217,20 +418,76 @@ async function runBlindJudgeInSbx({
       );
     }
 
+    let bridgePorts;
+    try {
+      bridgePorts = JSON.parse(waitRes.stdout.trim());
+    } catch (err) {
+      throw new Error(
+        `Failed to parse bridge ports from ${appSbxName}: ${err.message}\n${waitRes.stdout}`,
+      );
+    }
+
+    const portMappings = [];
+    for (const targetPort of targetPorts) {
+      const bridgePort = Number(bridgePorts?.[String(targetPort)]);
+      if (!Number.isInteger(bridgePort) || bridgePort < 1) {
+        throw new Error(
+          `Missing bridge port for server port ${targetPort} in ${appSbxName}`,
+        );
+      }
+      const published = sbx.publishPort(appSbxName, bridgePort);
+      portMappings.push({
+        targetPort,
+        bridgePort,
+        hostPort: published.hostPort,
+      });
+    }
+
+    logStep(
+      logger,
+      `Blind Judge [${epicSlug}, attempt ${attempt}]: creating separate Judge sandbox ${judgeSbxName} (spec :ro only, no candidate code)...`,
+    );
+    sbx.createSandbox({
+      sandboxName: judgeSbxName,
+      primaryWorkspace: scratchDir,
+      extraMounts: [{ source: specDir, target: "/workspace/spec", mode: "ro" }],
+      template: specConfig.sandbox.template ?? appConfig.sandbox.template,
+      clone: false,
+      networkProfile: specConfig.sandbox.judgeNetwork,
+    });
+    judgeSbxCreated = true;
+
     const mcpPlan = buildBrowserMcpSetupScript(specConfig.browserMcp);
-    const mcpRes = sbx.execInSandbox(sbxName, mcpPlan.script);
+    const mcpRes = sbx.execInSandbox(judgeSbxName, mcpPlan.script);
     if (mcpRes.status !== 0) {
       throw new Error(
-        `Failed to configure browser MCP in ${sbxName}:\n${mcpRes.stderr || mcpRes.stdout}`,
+        `Failed to configure browser MCP in ${judgeSbxName}:\n${mcpRes.stderr || mcpRes.stdout}`,
       );
     }
     const usedNpxFallback =
       mcpPlan.requiresNpmFallback || mcpRes.stdout.includes("NPX_FALLBACK");
-    const effectiveJudgeNet =
-      usedNpxFallback && specConfig.sandbox.judgeNetwork === "locked"
-        ? "deps-ro"
-        : specConfig.sandbox.judgeNetwork;
-    sbx.applyNetworkProfile(sbxName, effectiveJudgeNet);
+    if (usedNpxFallback && specConfig.sandbox.judgeNetwork === "locked") {
+      sbx.applyNetworkProfile(judgeSbxName, "deps-ro");
+    }
+
+    const allowedAppResources = portMappings
+      .map((m) => `localhost:${m.hostPort}`)
+      .join(",");
+    sbx.allowNetworkResource(judgeSbxName, allowedAppResources);
+
+    judgeProxyProc = sbx.spawnInSandbox(
+      judgeSbxName,
+      buildJudgeProxyScript(portMappings),
+    );
+    const proxyWaitRes = sbx.execInSandbox(
+      judgeSbxName,
+      buildJudgeProxyWaitScript(appConfig.server.url),
+    );
+    if (proxyWaitRes.status !== 0) {
+      throw new Error(
+        `Judge sandbox ${judgeSbxName} could not reach candidate app at ${appConfig.server.url}:\n${proxyWaitRes.stderr || proxyWaitRes.stdout}`,
+      );
+    }
 
     const target = targetOverride ?? specConfig.judge.defaultTarget;
     logStep(
@@ -240,7 +497,7 @@ async function runBlindJudgeInSbx({
 
     let judgeRes;
     if (specConfig.judge.command) {
-      judgeRes = sbx.execInSandbox(sbxName, specConfig.judge.command, {
+      judgeRes = sbx.execInSandbox(judgeSbxName, specConfig.judge.command, {
         workdir: "/workspace/spec",
         env: {
           APP_URL: appConfig.server.url,
@@ -263,7 +520,7 @@ async function runBlindJudgeInSbx({
         model,
         effort,
       });
-      judgeRes = sbx.execInSandbox(sbxName, judgeGuestScript, {
+      judgeRes = sbx.execInSandbox(judgeSbxName, judgeGuestScript, {
         workdir: "/workspace/spec",
       });
     }
@@ -286,19 +543,27 @@ async function runBlindJudgeInSbx({
       enforceVerbatimHints: specConfig.enforceVerbatimHints,
     });
   } finally {
+    if (judgeProxyProc) {
+      judgeProxyProc.kill("SIGTERM");
+    }
     const teardownLines = [
       "set +e",
-      'if [ -f /root/server.pid ]; then PID="$(cat /root/server.pid)"; kill -- "-$PID" 2>/dev/null || kill "$PID" 2>/dev/null || true; fi',
+      'if [ -f /tmp/local-loop-server.pid ]; then PID="$(cat /tmp/local-loop-server.pid)"; kill -- "-$PID" 2>/dev/null || kill "$PID" 2>/dev/null || true; fi',
       appConfig.server.teardownCommand
-        ? `cd /root/candidate-app 2>/dev/null && (${appConfig.server.teardownCommand}) >/dev/null 2>&1 || true`
+        ? `(${appConfig.server.teardownCommand}) >/dev/null 2>&1 || true`
         : "true",
     ].join("\n");
-    sbx.execInSandbox(sbxName, teardownLines, {
-      user: "root",
+    sbx.execInSandbox(appSbxName, teardownLines, {
       env: appConfig.server.env,
     });
+    if (appBridgeProc) {
+      appBridgeProc.kill("SIGTERM");
+    }
     if (!keepSandboxes) {
-      sbx.removeSandbox(sbxName);
+      if (judgeSbxCreated) {
+        sbx.removeSandbox(judgeSbxName);
+      }
+      sbx.removeSandbox(appSbxName);
     }
   }
 }

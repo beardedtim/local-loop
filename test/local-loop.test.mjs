@@ -31,10 +31,14 @@ import {
   parseMarkdownFrontmatter,
   selectEpicsToRun,
 } from "../src/epics.mjs";
-import { runLocalLoop } from "../src/orchestrator.mjs";
+import {
+  collectLoopbackServerPorts,
+  runLocalLoop,
+} from "../src/orchestrator.mjs";
 import { loadPromptFile, stageRenderedSubagents } from "../src/prompts.mjs";
 import {
   assertDisjointDirectories,
+  parsePublishedPortOutput,
   planNetworkPolicyCommands,
   planSbxCreateArgs,
   resolvePreferredTemplate,
@@ -212,6 +216,33 @@ test("sbx helpers plan isolated create mounts, templates, and network rules", ()
   assert.ok(lockedCmds.some((c) => c[1] === "allow"));
   assert.ok(
     lockedCmds.some((c) => c[1] === "deny" && c.at(-1)?.includes("github.com")),
+  );
+
+  const published = parsePublishedPortOutput(
+    JSON.stringify([
+      {
+        action: "published",
+        host_ip: "127.0.0.1",
+        host_port: 32781,
+        sandbox_port: 41234,
+        protocol: "tcp4",
+      },
+    ]),
+    41234,
+  );
+  assert.deepEqual(published, {
+    hostIp: "127.0.0.1",
+    hostPort: 32781,
+    sandboxPort: 41234,
+    protocol: "tcp4",
+  });
+
+  assert.deepEqual(
+    collectLoopbackServerPorts({
+      url: "http://127.0.0.1:5173",
+      readyUrls: ["http://127.0.0.1:4173/health", "http://127.0.0.1:5173/"],
+    }),
+    [5173, 4173],
   );
 });
 
@@ -399,7 +430,11 @@ test("runLocalLoop orchestrates full multi-ticket epic via single persistent Epi
 
     const sandboxes = new Map();
     const epicSandboxesCreated = [];
+    const appSandboxesCreated = [];
     const judgeSandboxesCreated = [];
+    const publishedPorts = [];
+    const allowedJudgeResources = [];
+    let spawnedProcessesKilled = 0;
     let coordinatorCalls = 0;
 
     const fakeSbx = {
@@ -413,6 +448,14 @@ test("runLocalLoop orchestrates full multi-ticket epic via single persistent Epi
               "Epic sandbox must never mount specDir",
             );
           }
+        } else if (spec.sandboxName.startsWith("ll-app-")) {
+          appSandboxesCreated.push(spec.sandboxName);
+          assert.equal(spec.clone, true);
+          assert.deepEqual(
+            spec.extraMounts,
+            [],
+            "Candidate app sandbox must never mount specDir or judge files",
+          );
         } else if (spec.sandboxName.startsWith("ll-judge-")) {
           judgeSandboxesCreated.push(spec.sandboxName);
           assert.deepEqual(spec.extraMounts, [
@@ -437,7 +480,6 @@ test("runLocalLoop orchestrates full multi-ticket epic via single persistent Epi
         sandboxes.set(spec.sandboxName, {
           workTree,
           mounts,
-          rootFiles: new Map(),
         });
         return {
           sandboxName: spec.sandboxName,
@@ -445,10 +487,46 @@ test("runLocalLoop orchestrates full multi-ticket epic via single persistent Epi
         };
       },
       applyNetworkProfile() {},
-      copyToSandbox(hostPath, sandboxName, destAbsPath) {
-        sandboxes.get(sandboxName).rootFiles.set(destAbsPath, readFileSync(hostPath));
+      allowNetworkResource(sandboxName, resource) {
+        assert.ok(sandboxName.startsWith("ll-judge-"));
+        allowedJudgeResources.push({ sandboxName, resource });
+      },
+      publishPort(sandboxName, sandboxPort) {
+        assert.ok(sandboxName.startsWith("ll-app-"));
+        const hostPort = 33000 + publishedPorts.length;
+        publishedPorts.push({ sandboxName, sandboxPort, hostPort });
+        return {
+          hostIp: "127.0.0.1",
+          hostPort,
+          sandboxPort,
+          protocol: "tcp4",
+        };
+      },
+      spawnInSandbox(sandboxName, _script, opts = {}) {
+        assert.notEqual(
+          opts.user,
+          "root",
+          `${sandboxName} must never spawn processes as root`,
+        );
+        return {
+          pid: 99999,
+          exited: Promise.resolve({ status: 0, stdout: "", stderr: "" }),
+          kill() {
+            spawnedProcessesKilled += 1;
+          },
+        };
+      },
+      copyToSandbox() {
+        assert.fail(
+          "copyToSandbox must not be used to place candidate app code into the Judge sandbox",
+        );
       },
       execInSandbox(sandboxName, script, opts = {}) {
+        assert.notEqual(
+          opts.user,
+          "root",
+          `${sandboxName} must never execute commands as root`,
+        );
         const vm = sandboxes.get(sandboxName);
 
         if (
@@ -538,12 +616,23 @@ test("runLocalLoop orchestrates full multi-ticket epic via single persistent Epi
           };
         }
 
-        if (sandboxName.startsWith("ll-judge-")) {
-          if (opts.user === "root") {
-            return { status: 0, stdout: "", stderr: "" };
+        if (sandboxName.startsWith("ll-app-")) {
+          if (script.includes("/tmp/local-loop-bridges.json")) {
+            return {
+              status: 0,
+              stdout: JSON.stringify({ 8080: 45123 }),
+              stderr: "",
+            };
           }
+          return { status: 0, stdout: "", stderr: "" };
+        }
+
+        if (sandboxName.startsWith("ll-judge-")) {
           if (script.includes("playwright-mcp")) {
             return { status: 0, stdout: "OFFLINE_READY\n", stderr: "" };
+          }
+          if (script.includes("/tmp/local-loop-proxy.ready")) {
+            return { status: 0, stdout: "", stderr: "" };
           }
           assert.equal(opts.workdir, "/workspace/spec");
           const isAttempt1 = sandboxName.endsWith("-a1");
@@ -590,7 +679,15 @@ test("runLocalLoop orchestrates full multi-ticket epic via single persistent Epi
     assert.equal(result.passed, true);
     assert.equal(result.epicsCompleted, 1);
     assert.equal(epicSandboxesCreated.length, 1);
+    assert.equal(appSandboxesCreated.length, 2);
     assert.equal(judgeSandboxesCreated.length, 2);
+    assert.equal(publishedPorts.length, 2);
+    assert.deepEqual(allowedJudgeResources, [
+      { sandboxName: judgeSandboxesCreated[0], resource: "localhost:33000" },
+      { sandboxName: judgeSandboxesCreated[1], resource: "localhost:33001" },
+    ]);
+    assert.equal(spawnedProcessesKilled, 4);
+    assert.equal(sandboxes.size, 0);
     assert.equal(coordinatorCalls, 3);
     assert.equal(result.epics[0].attemptsUsed, 2);
     assert.equal(result.epics[0].attempts[0].gateRetriesUsed, 1);

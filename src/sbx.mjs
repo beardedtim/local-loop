@@ -404,6 +404,40 @@ export function planSbxCreateArgs({
   return args;
 }
 
+export function parsePublishedPortOutput(stdout, expectedSandboxPort) {
+  let parsed;
+  try {
+    parsed = JSON.parse(String(stdout).trim());
+  } catch (err) {
+    throw new Error(
+      `Failed to parse sbx port publish JSON output: ${err.message}\n${String(stdout).trim()}`,
+    );
+  }
+  const entries = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed?.ports)
+      ? parsed.ports
+      : [];
+  const match =
+    entries.find(
+      (entry) =>
+        expectedSandboxPort !== undefined &&
+        Number(entry?.sandbox_port) === Number(expectedSandboxPort),
+    ) ?? entries[0];
+  const hostPort = Number(match?.host_port);
+  if (!match || !Number.isInteger(hostPort) || hostPort < 1) {
+    throw new Error(
+      `sbx port publish did not return a valid host_port for sandbox port ${expectedSandboxPort}:\n${String(stdout).trim()}`,
+    );
+  }
+  return {
+    hostIp: match.host_ip ?? "127.0.0.1",
+    hostPort,
+    sandboxPort: Number(match.sandbox_port ?? expectedSandboxPort),
+    protocol: match.protocol ?? "tcp4",
+  };
+}
+
 export function createHostProcessRunner() {
   return {
     run(command, args, options = {}) {
@@ -463,6 +497,44 @@ export function createHostProcessRunner() {
           });
         });
       });
+    },
+    spawn(command, args, options = {}) {
+      const child = spawn(command, args, {
+        cwd: options.cwd,
+        env: options.env ? { ...process.env, ...options.env } : process.env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const outChunks = [];
+      const errChunks = [];
+      child.stdout?.on("data", (c) => outChunks.push(c));
+      child.stderr?.on("data", (c) => errChunks.push(c));
+      const exited = new Promise((resolvePromise) => {
+        child.on("error", (err) => {
+          resolvePromise({
+            status: 1,
+            stdout: Buffer.concat(outChunks).toString("utf8"),
+            stderr: `${Buffer.concat(errChunks).toString("utf8")}\n${err.message}`.trim(),
+          });
+        });
+        child.on("close", (code) => {
+          resolvePromise({
+            status: code ?? 1,
+            stdout: Buffer.concat(outChunks).toString("utf8"),
+            stderr: Buffer.concat(errChunks).toString("utf8"),
+          });
+        });
+      });
+      return {
+        pid: child.pid,
+        exited,
+        kill(signal = "SIGTERM") {
+          try {
+            child.kill(signal);
+          } catch {
+            // Already exited.
+          }
+        },
+      };
     },
   };
 }
@@ -577,6 +649,45 @@ export function makeSbxDriver({
     return Promise.resolve(execInSandbox(sandboxName, script, options));
   }
 
+  function spawnInSandbox(sandboxName, script, options = {}) {
+    if (typeof runner.spawn !== "function") {
+      throw new Error("Process runner does not support spawn()");
+    }
+    return runner.spawn(sbxBin, buildExecArgs(sandboxName, script, options));
+  }
+
+  function publishPort(sandboxName, sandboxPort) {
+    const out = runChecked(
+      sbxBin,
+      [
+        "port",
+        "publish",
+        sandboxName,
+        String(sandboxPort),
+        "--json",
+        "--no-input",
+      ],
+      `sbx port publish ${sandboxName}:${sandboxPort}`,
+    );
+    return parsePublishedPortOutput(out, sandboxPort);
+  }
+
+  function allowNetworkResource(sandboxName, resource) {
+    runChecked(
+      sbxBin,
+      [
+        "policy",
+        "allow",
+        "network",
+        "--no-input",
+        "--sandbox",
+        sandboxName,
+        resource,
+      ],
+      `sbx policy allow network (${resource}) ${sandboxName}`,
+    );
+  }
+
   function copyToSandbox(hostPath, sandboxName, destAbsPath) {
     runChecked(
       sbxBin,
@@ -589,8 +700,11 @@ export function makeSbxDriver({
     detectTemplate,
     createSandbox,
     applyNetworkProfile,
+    allowNetworkResource,
+    publishPort,
     execInSandbox,
     execInSandboxAsync,
+    spawnInSandbox,
     copyToSandbox,
     removeSandbox,
   };
