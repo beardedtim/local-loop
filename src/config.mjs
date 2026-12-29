@@ -254,6 +254,12 @@ export function parseAppConfigObject(raw, sourceLabel = "appConfig") {
         `${sourceLabel}.sandbox`,
         "docs",
       ),
+      gateNetwork: asNetworkProfile(
+        sandbox,
+        "gateNetwork",
+        `${sourceLabel}.sandbox`,
+        "balanced",
+      ),
       judgeServerNetwork: asNetworkProfile(
         sandbox,
         "judgeServerNetwork",
@@ -305,6 +311,7 @@ export function parseAppConfigObject(raw, sourceLabel = "appConfig") {
         "gateCommand",
         `${sourceLabel}.innerLoop`,
       ),
+      gateSandbox: inner.gateSandbox !== false,
       reviewers: {
         adversarial: adversarialReviewer,
         architecture: architectureReviewer,

@@ -10,6 +10,7 @@ sandbox:
   bootstrapCommand: pnpm install --offline || pnpm install
   refinerNetwork: docs
   coderNetwork: docs
+  gateNetwork: balanced
   judgeServerNetwork: balanced
 
 refiner:
@@ -25,7 +26,8 @@ refiner:
 innerLoop:
   maxIterations: 3
   coderVerifyCommand: task verify:fast
-  gateCommand: task verify:fast
+  gateCommand: task verify
+  gateSandbox: true
   reviewers:
     adversarial:
       enabled: true

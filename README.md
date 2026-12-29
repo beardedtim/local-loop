@@ -37,9 +37,14 @@ flowchart TD
         MoreWaves -- "Yes" --> Refiner
     end
 
-    MoreWaves -- "No" --> Gate{"Host deterministic gateCommand passes?"}:::gate
-    Gate -- "No (resume coordinator)" --> Coord
-    Gate -- "Yes (export git bundle)" --> AppSbx
+    MoreWaves -- "No (export git bundle)" --> GateSbx
+
+    subgraph GateSbx["Disposable Verify / Gate Sandbox (ll-gate-*, gateNetwork: balanced, no --spec mount)"]
+        Gate{"gateCommand passes (e.g. task verify)?"}:::gate
+    end
+
+    Gate -- "No (failure report -> resume coordinator)" --> Coord
+    Gate -- "Yes (same candidate bundle)" --> AppSbx
 
     subgraph AppSbx["Disposable Candidate App Sandbox (per outer attempt, no --spec mount)"]
         AppSrv["agent (non-root): --clone candidate-app, starts server & readyUrls, publishes port to host loopback"]:::appSrv
@@ -68,6 +73,7 @@ flowchart TD
     classDef done fill:#14532d,stroke:#4ade80,stroke-width:2px,color:#f0fdf4
 
     style EpicSbx fill:#1e1b4b22,stroke:#818cf8,stroke-width:2px,stroke-dasharray:5 5
+    style GateSbx fill:#78350f22,stroke:#fbbf24,stroke-width:2px,stroke-dasharray:5 5
     style AppSbx fill:#7f1d1d22,stroke:#f87171,stroke-width:2px,stroke-dasharray:5 5
     style JudgeSbx fill:#4c051922,stroke:#fb7185,stroke-width:2px,stroke-dasharray:5 5
 ```
@@ -114,9 +120,9 @@ Each folder configures itself via `.local-loop.yaml` (or `.local-loop.yml`, `loc
 
 - **Application folder (`<app-dir>/.local-loop.yaml`)** — see [`examples/app.local-loop.yaml`](./examples/app.local-loop.yaml):
   - `tickets` — `{ dir: ".tickets", specsDir: ".specs", ignoreDirs: ["templates"] }`
-  - `sandbox` — `template`, `bootstrapCommand`, `refinerNetwork`, `coderNetwork`, `judgeServerNetwork`, `env`
+  - `sandbox` — `template`, `bootstrapCommand`, `refinerNetwork`, `coderNetwork`, `gateNetwork`, `judgeServerNetwork`, `env`
   - `refiner` — `contextFiles` (defaults to `.docs/` layout), `instructions`
-  - `innerLoop` — `maxIterations`, `coderVerifyCommand`, `gateCommand`, and `reviewers.{adversarial, architecture}`
+  - `innerLoop` — `maxIterations`, `coderVerifyCommand`, `gateCommand`, `gateSandbox` (default `true`: runs `gateCommand` in a separate disposable `ll-gate-*` sandbox with `gateNetwork`), and `reviewers.{adversarial, architecture}`
   - `server` — `mode` (`judge-sbx` | `host`), `url`, `setupCommand`, `startCommand`, `readyUrls`, `readyCommand`, `readyTimeoutSeconds`, `teardownCommand`, `env`
   - `delivery` — `baseBranch`, `branchPrefix`, `landOnPass` (`branch` | `merge` | `bundle-only`)
 - **Specification folder (`<spec-dir>/.local-loop.yaml`)** — see [`examples/spec.local-loop.yaml`](./examples/spec.local-loop.yaml):
@@ -138,6 +144,14 @@ Validate both project configs, discovered epics, and airlock separation:
 local-loop validate \
   --app ~/Projects/tulant \
   --spec ~/Projects/tulant-scenarios
+```
+
+Run the standalone Verify / Gate Sandbox on demand against an app repository (uses `gateCommand` + `gateNetwork` in an isolated `ll-gate-*` sandbox):
+
+```bash
+local-loop verify --app ~/Projects/tulant
+# Or override the command:
+local-loop verify --app ~/Projects/tulant --command "task verify:slow"
 ```
 
 Run the next ready epic (or target a specific epic with `--epic`, or all remaining epics with `--all-epics`):

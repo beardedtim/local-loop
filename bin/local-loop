@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { collectAllowedSpecHints } from "../src/airlock.mjs";
 import { loadAppConfig, loadSpecConfig } from "../src/config.mjs";
 import { discoverEpics } from "../src/epics.mjs";
-import { runLocalLoop } from "../src/orchestrator.mjs";
+import { runLocalLoop, runStandaloneVerify } from "../src/orchestrator.mjs";
 import { assertDisjointDirectories, makeSbxDriver } from "../src/sbx.mjs";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -15,17 +15,19 @@ const REPO_ROOT = resolve(THIS_DIR, "..");
 function printHelp() {
   process.stderr.write(`Usage:
   local-loop run --app <app-dir> --spec <spec-dir> [--epic <slug-or-id> | --all-epics] [options]
+  local-loop verify --app <app-dir> [--app-config <path>] [--command <cmd>] [options]
   local-loop epics --app <app-dir> [--app-config <path>]
   local-loop validate --app <app-dir> --spec <spec-dir> [--app-config <path>] [--spec-config <path>]
   local-loop setup [status|auth|toolchain] [--from <base-template>]
 
-Options for 'run':
+Options for 'run' / 'verify':
   --app <dir>           Application repository/folder (owns .local-loop.yaml with kind: app)
   --spec <dir>          Holdout specification folder (owns .local-loop.yaml with kind: spec)
   --epic <slug-or-id>   Epic folder slug or id under <app>/.tickets (auto-picks next ready epic if omitted)
   --all-epics           Run every remaining incomplete epic in topological order
   --app-config <file>   Explicit app YAML config path (defaults to <app>/.local-loop.yaml)
   --spec-config <file>  Explicit spec YAML config path (defaults to <spec>/.local-loop.yaml)
+  --command <cmd>       Override gateCommand for 'local-loop verify'
   --task <text>         Optional extra instructions (or standalone goal when no .tickets/ epics exist)
   --task-file <file>    Read optional instructions / standalone goal from a file
   --target <target>     Override spec judge target (e.g. "scenarios/05-private-journal.feature")
@@ -121,6 +123,9 @@ async function main() {
           specDir: spec.specDir,
           specConfigPath: spec.configPath,
           resolvedTemplate: detectedTemplate ?? "sbx/antigravity:latest",
+          coderNetwork: app.config.sandbox.coderNetwork,
+          gateNetwork: app.config.sandbox.gateNetwork,
+          gateSandbox: app.config.innerLoop.gateSandbox,
           serverMode: app.config.server.mode,
           serverUrl: app.config.server.url,
           passingScore: spec.config.passingScore,
@@ -139,6 +144,24 @@ async function main() {
       )}\n`,
     );
     return;
+  }
+
+  if (subcmd === "verify") {
+    if (!flags.app) {
+      throw new Error("verify requires --app <dir>");
+    }
+    const summary = await runStandaloneVerify({
+      appDir: flags.app,
+      appConfigPath: flags["app-config"],
+      commandOverride: flags.command,
+      runsRootDir: flags["runs-dir"]
+        ? resolve(flags["runs-dir"])
+        : resolve(REPO_ROOT, ".runs"),
+      runId: flags["run-id"],
+      keepSandboxes: Boolean(flags["keep-sandboxes"]),
+    });
+    process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
+    process.exit(summary.passed ? 0 : 1);
   }
 
   if (subcmd === "run") {
@@ -172,7 +195,7 @@ async function main() {
   }
 
   throw new Error(
-    `Unknown subcommand "${subcmd}" (expected run, epics, validate, or setup)`,
+    `Unknown subcommand "${subcmd}" (expected run, verify, epics, validate, or setup)`,
   );
 }
 

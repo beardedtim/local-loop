@@ -34,6 +34,7 @@ import {
 import {
   collectLoopbackServerPorts,
   runLocalLoop,
+  runStandaloneVerify,
 } from "../src/orchestrator.mjs";
 import { loadPromptFile, stageRenderedSubagents } from "../src/prompts.mjs";
 import {
@@ -68,6 +69,9 @@ test("parseAppConfigObject and parseSpecConfigObject validate YAML config schema
   });
   assert.equal(app.tickets.dir, ".tickets");
   assert.equal(app.tickets.specsDir, ".specs");
+  assert.equal(app.sandbox.coderNetwork, "docs");
+  assert.equal(app.sandbox.gateNetwork, "balanced");
+  assert.equal(app.innerLoop.gateSandbox, true);
   assert.equal(app.server.mode, "judge-sbx");
   assert.equal(app.innerLoop.reviewers.adversarial.enabled, true);
   assert.equal(app.innerLoop.reviewers.architecture.enabled, true);
@@ -430,6 +434,7 @@ test("runLocalLoop orchestrates full multi-ticket epic via single persistent Epi
 
     const sandboxes = new Map();
     const epicSandboxesCreated = [];
+    const gateSandboxesCreated = [];
     const appSandboxesCreated = [];
     const judgeSandboxesCreated = [];
     const publishedPorts = [];
@@ -442,12 +447,22 @@ test("runLocalLoop orchestrates full multi-ticket epic via single persistent Epi
       createSandbox(spec) {
         if (spec.sandboxName.startsWith("ll-epic-")) {
           epicSandboxesCreated.push(spec.sandboxName);
+          assert.equal(spec.networkProfile, "docs");
           for (const m of spec.extraMounts) {
             assert.ok(
               !m.source.startsWith(specDir),
               "Epic sandbox must never mount specDir",
             );
           }
+        } else if (spec.sandboxName.startsWith("ll-gate-")) {
+          gateSandboxesCreated.push(spec.sandboxName);
+          assert.equal(spec.clone, true);
+          assert.equal(spec.networkProfile, "balanced");
+          assert.deepEqual(
+            spec.extraMounts,
+            [],
+            "Gate sandbox must never mount specDir",
+          );
         } else if (spec.sandboxName.startsWith("ll-app-")) {
           appSandboxesCreated.push(spec.sandboxName);
           assert.equal(spec.clone, true);
@@ -679,6 +694,7 @@ test("runLocalLoop orchestrates full multi-ticket epic via single persistent Epi
     assert.equal(result.passed, true);
     assert.equal(result.epicsCompleted, 1);
     assert.equal(epicSandboxesCreated.length, 1);
+    assert.equal(gateSandboxesCreated.length, 3);
     assert.equal(appSandboxesCreated.length, 2);
     assert.equal(judgeSandboxesCreated.length, 2);
     assert.equal(publishedPorts.length, 2);
@@ -713,6 +729,120 @@ test("runLocalLoop orchestrates full multi-ticket epic via single persistent Epi
       { encoding: "utf8" },
     );
     assert.match(landedEpicMd, /status:\s*done/u);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("runStandaloneVerify runs gateCommand in an isolated ll-gate-* sandbox with gateNetwork and cleans up", async () => {
+  const root = makeTempDir("ll-verify-test-");
+  const appDir = join(root, "my-app");
+  const runsDir = join(root, "runs");
+
+  try {
+    mkdirSync(appDir, { recursive: true });
+    execFileSync("git", ["-C", appDir, "init", "-q", "-b", "main"]);
+    writeFileSync(join(appDir, "ok.txt"), "ready\n", "utf8");
+    writeFileSync(
+      join(appDir, ".local-loop.yml"),
+      [
+        "kind: app",
+        "sandbox:",
+        "  coderNetwork: docs",
+        "  gateNetwork: balanced",
+        "innerLoop:",
+        "  gateCommand: test -f ok.txt",
+        "server:",
+        "  url: http://127.0.0.1:8080",
+        "  startCommand: python3 -m http.server 8080",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    execFileSync("git", ["-C", appDir, "add", "-A"]);
+    execFileSync("git", [
+      "-C",
+      appDir,
+      "-c",
+      "user.name=test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "-q",
+      "-m",
+      "init",
+    ]);
+
+    const sandboxes = new Map();
+    const createdSpecs = [];
+    const fakeSbx = {
+      createSandbox(spec) {
+        createdSpecs.push(spec);
+        const workTree = makeTempDir(`fake-gate-${spec.sandboxName}-`);
+        rmSync(workTree, { recursive: true, force: true });
+        execFileSync("git", [
+          "clone",
+          "--quiet",
+          "--local",
+          spec.primaryWorkspace,
+          workTree,
+        ]);
+        sandboxes.set(spec.sandboxName, { workTree });
+        return { sandboxName: spec.sandboxName };
+      },
+      execInSandbox(sandboxName, script, opts = {}) {
+        assert.notEqual(opts.user, "root");
+        const vm = sandboxes.get(sandboxName);
+        try {
+          const out = execFileSync("bash", ["-c", script], {
+            cwd: vm.workTree,
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          return { status: 0, stdout: out, stderr: "" };
+        } catch (err) {
+          return {
+            status: err.status ?? 1,
+            stdout: String(err.stdout ?? ""),
+            stderr: String(err.stderr ?? ""),
+          };
+        }
+      },
+      removeSandbox(name) {
+        const vm = sandboxes.get(name);
+        if (vm) {
+          rmSync(vm.workTree, { recursive: true, force: true });
+          sandboxes.delete(name);
+        }
+      },
+    };
+
+    const passRes = await runStandaloneVerify({
+      appDir,
+      runsRootDir: runsDir,
+      runId: "vpass1",
+      sbxDriver: fakeSbx,
+      logger: () => {},
+    });
+    assert.equal(passRes.passed, true);
+    assert.equal(passRes.exitCode, 0);
+    assert.equal(passRes.networkProfile, "balanced");
+    assert.equal(createdSpecs[0].networkProfile, "balanced");
+    assert.equal(createdSpecs[0].clone, true);
+    assert.deepEqual(createdSpecs[0].extraMounts, []);
+    assert.equal(sandboxes.size, 0);
+
+    const failRes = await runStandaloneVerify({
+      appDir,
+      commandOverride: "test -f missing.txt",
+      runsRootDir: runsDir,
+      runId: "vfail1",
+      sbxDriver: fakeSbx,
+      logger: () => {},
+    });
+    assert.equal(failRes.passed, false);
+    assert.equal(failRes.exitCode, 1);
+    assert.equal(sandboxes.size, 0);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

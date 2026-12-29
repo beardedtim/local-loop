@@ -325,6 +325,75 @@ function buildMarkEpicDoneScript(epicRelPath, epicId) {
   ].join("\n");
 }
 
+export function runGateInSbx({
+  sbx,
+  runId,
+  label,
+  candidateRepoDir,
+  appConfig,
+  gateCommand = appConfig.innerLoop.gateCommand,
+  keepSandboxes = false,
+  logger = () => {},
+}) {
+  const gateSbxName = sanitizeSandboxName(
+    `ll-gate-${String(label).slice(0, 22)}-${runId}`,
+  );
+  logStep(
+    logger,
+    `Verify Gate [${label}]: creating isolated Gate sandbox ${gateSbxName} (network=${appConfig.sandbox.gateNetwork}, no spec mount)...`,
+  );
+  sbx.createSandbox({
+    sandboxName: gateSbxName,
+    primaryWorkspace: candidateRepoDir,
+    extraMounts: [],
+    template: appConfig.sandbox.template,
+    clone: true,
+    networkProfile: appConfig.sandbox.gateNetwork,
+    env: appConfig.sandbox.env,
+  });
+
+  try {
+    if (appConfig.sandbox.bootstrapCommand) {
+      logStep(
+        logger,
+        `Verify Gate [${label}]: running bootstrapCommand inside ${gateSbxName}...`,
+      );
+      const bootRes = sbx.execInSandbox(
+        gateSbxName,
+        appConfig.sandbox.bootstrapCommand,
+      );
+      if (bootRes.status !== 0) {
+        const bootOut = `${bootRes.stdout}\n${bootRes.stderr}`.trim();
+        return {
+          status: bootRes.status,
+          stdout: bootRes.stdout,
+          stderr: bootRes.stderr,
+          output: `bootstrapCommand failed (exit ${bootRes.status}):\n${bootOut}`,
+          sandboxName: gateSbxName,
+        };
+      }
+    }
+
+    logStep(
+      logger,
+      `Verify Gate [${label}]: running gate command (${gateCommand}) inside ${gateSbxName}...`,
+    );
+    const gateRes = sbx.execInSandbox(gateSbxName, gateCommand);
+    const output = `${gateRes.stdout}\n${gateRes.stderr}`.trim();
+    return {
+      status: gateRes.status,
+      stdout: gateRes.stdout,
+      stderr: gateRes.stderr,
+      output,
+      sandboxName: gateSbxName,
+    };
+  } finally {
+    if (!keepSandboxes) {
+      sbx.removeSandbox(gateSbxName);
+    }
+  }
+}
+
 export async function runBlindJudgeInSbx({
   sbx,
   runId,
@@ -854,32 +923,61 @@ async function runSingleEpicOuterLoop({
 
       // Host-enforced deterministic gate check before handing off to Blind Judge
       let gateRetriesUsed = 0;
+      let exported = null;
       if (appConfig.innerLoop.gateCommand) {
         for (let g = 1; g <= maxGateRetries; g += 1) {
-          sbx.execInSandbox(
-            epicSbxName,
-            `if [ -n "$(git status --porcelain)" ]; then git add -A && git -c user.name='local-loop' -c user.email='local-loop@local' commit -q -m 'chore: checkpoint uncommitted work'; fi`,
-          );
-          logStep(
-            logger,
-            `Epic "${epic.slug}" [outer attempt ${attempt}]: running deterministic gate (${appConfig.innerLoop.gateCommand})...`,
-          );
-          const gateRes = sbx.execInSandbox(
-            epicSbxName,
-            appConfig.innerLoop.gateCommand,
-          );
-          const combinedGateOut = `${gateRes.stdout}\n${gateRes.stderr}`.trim();
+          let gateStatus;
+          let combinedGateOut;
+
+          if (appConfig.innerLoop.gateSandbox) {
+            exported = exportCandidateFromSandbox({
+              sbx,
+              sandboxName: epicSbxName,
+              seedRepoDir,
+              bundlePath: join(attemptDir, "candidate.bundle"),
+              candidateOutDir: join(attemptDir, "candidate-app"),
+              branchName,
+              commitMessage: `feat(${epic.slug}): checkpoint outer attempt ${attempt} gate ${g}`,
+            });
+            const gateRes = runGateInSbx({
+              sbx,
+              runId: `${runId}-a${attempt}-g${g}`,
+              label: epic.slug,
+              candidateRepoDir: exported.candidateOutDir,
+              appConfig,
+              keepSandboxes,
+              logger,
+            });
+            gateStatus = gateRes.status;
+            combinedGateOut = gateRes.output;
+          } else {
+            sbx.execInSandbox(
+              epicSbxName,
+              `if [ -n "$(git status --porcelain)" ]; then git add -A && git -c user.name='local-loop' -c user.email='local-loop@local' commit -q -m 'chore: checkpoint uncommitted work'; fi`,
+            );
+            logStep(
+              logger,
+              `Epic "${epic.slug}" [outer attempt ${attempt}]: running deterministic gate (${appConfig.innerLoop.gateCommand})...`,
+            );
+            const gateRes = sbx.execInSandbox(
+              epicSbxName,
+              appConfig.innerLoop.gateCommand,
+            );
+            gateStatus = gateRes.status;
+            combinedGateOut = `${gateRes.stdout}\n${gateRes.stderr}`.trim();
+          }
+
           writeFileSync(
             join(attemptDir, `gate-check-${g}.log`),
             `${combinedGateOut}\n`,
             "utf8",
           );
-          if (gateRes.status === 0) {
+          if (gateStatus === 0) {
             break;
           }
           gateRetriesUsed = g;
           const failureReport = [
-            `Command: ${appConfig.innerLoop.gateCommand} (exit ${gateRes.status})`,
+            `Command: ${appConfig.innerLoop.gateCommand} (exit ${gateStatus})`,
             combinedGateOut || "(no stdout/stderr output)",
           ].join("\n");
           if (g === maxGateRetries) {
@@ -920,19 +1018,22 @@ async function runSingleEpicOuterLoop({
           if (fixParsed.conversationId) {
             coordinatorConversationId = fixParsed.conversationId;
           }
+          exported = null;
         }
       }
 
       // Export candidate epic bundle & hand across the airlock to the Blind Judge
-      let exported = exportCandidateFromSandbox({
-        sbx,
-        sandboxName: epicSbxName,
-        seedRepoDir,
-        bundlePath: join(attemptDir, "candidate.bundle"),
-        candidateOutDir: join(attemptDir, "candidate-app"),
-        branchName,
-        commitMessage: `feat(${epic.slug}): checkpoint outer attempt ${attempt}`,
-      });
+      if (!exported) {
+        exported = exportCandidateFromSandbox({
+          sbx,
+          sandboxName: epicSbxName,
+          seedRepoDir,
+          bundlePath: join(attemptDir, "candidate.bundle"),
+          candidateOutDir: join(attemptDir, "candidate-app"),
+          branchName,
+          commitMessage: `feat(${epic.slug}): checkpoint outer attempt ${attempt}`,
+        });
+      }
 
       const verdict =
         appConfig.server.mode === "host"
@@ -1189,6 +1290,73 @@ export async function runLocalLoop({
     branchName: lastEpic?.branchName,
     delivery: lastEpic?.delivery,
     epics: epicResults,
+  };
+  writeFileSync(
+    join(runDir, "summary.json"),
+    `${JSON.stringify(summary, null, 2)}\n`,
+    "utf8",
+  );
+  return summary;
+}
+
+export async function runStandaloneVerify({
+  appDir,
+  appConfigPath,
+  commandOverride,
+  runsRootDir = resolve(process.cwd(), ".runs"),
+  runId = makeRunId(),
+  keepSandboxes = false,
+  sbxDriver,
+  processRunner,
+  logger = (msg) => process.stderr.write(`${msg}\n`),
+}) {
+  const loadedApp = loadAppConfig(appDir, appConfigPath);
+  const gateCommand =
+    commandOverride ??
+    loadedApp.config.innerLoop.gateCommand ??
+    loadedApp.config.innerLoop.coderVerifyCommand;
+  if (!gateCommand) {
+    throw new Error(
+      `No gateCommand or coderVerifyCommand configured in ${loadedApp.configPath} and no --command override was provided.`,
+    );
+  }
+
+  const runner = processRunner ?? createHostProcessRunner();
+  const sbx = sbxDriver ?? makeSbxDriver({ runner });
+
+  const runDir = resolve(runsRootDir, `verify-${runId}`);
+  mkdirSync(runDir, { recursive: true });
+
+  const seed = stageSeedGitRepo(
+    loadedApp.appDir,
+    join(runDir, "seed-app"),
+    loadedApp.config.delivery.baseBranch,
+  );
+
+  const gateRes = runGateInSbx({
+    sbx,
+    runId,
+    label: "verify",
+    candidateRepoDir: seed.stagedRepoDir,
+    appConfig: loadedApp.config,
+    gateCommand,
+    keepSandboxes,
+    logger,
+  });
+
+  const logPath = join(runDir, "gate.log");
+  writeFileSync(logPath, `${gateRes.output}\n`, "utf8");
+
+  const summary = {
+    runId,
+    runDir,
+    appDir: loadedApp.appDir,
+    passed: gateRes.status === 0,
+    exitCode: gateRes.status,
+    command: gateCommand,
+    networkProfile: loadedApp.config.sandbox.gateNetwork,
+    sandboxName: gateRes.sandboxName,
+    logPath,
   };
   writeFileSync(
     join(runDir, "summary.json"),
