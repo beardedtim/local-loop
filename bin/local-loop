@@ -1,0 +1,182 @@
+#!/usr/bin/env node
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { collectAllowedSpecHints } from "../src/airlock.mjs";
+import { loadAppConfig, loadSpecConfig } from "../src/config.mjs";
+import { discoverEpics } from "../src/epics.mjs";
+import { runLocalLoop } from "../src/orchestrator.mjs";
+import { assertDisjointDirectories, makeSbxDriver } from "../src/sbx.mjs";
+
+const THIS_DIR = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(THIS_DIR, "..");
+
+function printHelp() {
+  process.stderr.write(`Usage:
+  local-loop run --app <app-dir> --spec <spec-dir> [--epic <slug-or-id> | --all-epics] [options]
+  local-loop epics --app <app-dir> [--app-config <path>]
+  local-loop validate --app <app-dir> --spec <spec-dir> [--app-config <path>] [--spec-config <path>]
+  local-loop setup [status|auth|toolchain] [--from <base-template>]
+
+Options for 'run':
+  --app <dir>           Application repository/folder (owns .local-loop.yaml with kind: app)
+  --spec <dir>          Holdout specification folder (owns .local-loop.yaml with kind: spec)
+  --epic <slug-or-id>   Epic folder slug or id under <app>/.tickets (auto-picks next ready epic if omitted)
+  --all-epics           Run every remaining incomplete epic in topological order
+  --app-config <file>   Explicit app YAML config path (defaults to <app>/.local-loop.yaml)
+  --spec-config <file>  Explicit spec YAML config path (defaults to <spec>/.local-loop.yaml)
+  --task <text>         Optional extra instructions (or standalone goal when no .tickets/ epics exist)
+  --task-file <file>    Read optional instructions / standalone goal from a file
+  --target <target>     Override spec judge target (e.g. "scenarios/05-private-journal.feature")
+  --runs-dir <dir>      Directory for run logs, bundles, and artifacts (default: ./.runs)
+  --run-id <id>         Explicit run identifier
+  --model <name>        Optional agy --model override
+  --effort <level>      Optional agy --effort override (low|medium|high|xhigh|max)
+  --keep-sandboxes      Keep sbx sandboxes after stages finish for manual inspection
+`);
+}
+
+function parseArgs(argv) {
+  const positional = [];
+  const flags = {};
+  const booleanFlags = new Set(["all-epics", "keep-sandboxes"]);
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "-h" || arg === "--help") {
+      flags.help = true;
+    } else if (arg.startsWith("--") && booleanFlags.has(arg.slice(2))) {
+      flags[arg.slice(2)] = true;
+    } else if (arg.startsWith("--")) {
+      const eqIdx = arg.indexOf("=");
+      if (eqIdx !== -1) {
+        flags[arg.slice(2, eqIdx)] = arg.slice(eqIdx + 1);
+      } else {
+        const val = argv[i + 1];
+        if (val === undefined) {
+          throw new Error(`Flag ${arg} requires a value`);
+        }
+        flags[arg.slice(2)] = val;
+        i += 1;
+      }
+    } else {
+      positional.push(arg);
+    }
+  }
+  return { positional, flags };
+}
+
+async function main() {
+  const argv = process.argv.slice(2);
+  if (argv[0] === "setup") {
+    const setupScript = resolve(REPO_ROOT, "scripts/setup-sbx.sh");
+    const res = spawnSync("bash", [setupScript, ...argv.slice(1)], {
+      stdio: "inherit",
+    });
+    process.exit(res.status ?? 1);
+  }
+
+  const { positional, flags } = parseArgs(argv);
+  const subcmd = positional[0];
+  if (flags.help || !subcmd) {
+    printHelp();
+    process.exit(flags.help ? 0 : 2);
+  }
+
+  if (subcmd === "epics") {
+    if (!flags.app) {
+      throw new Error("epics requires --app <dir>");
+    }
+    const app = loadAppConfig(flags.app, flags["app-config"]);
+    const epics = discoverEpics(app.appDir, {
+      ticketsDir: app.config.tickets.dir,
+      specsDir: app.config.tickets.specsDir,
+      ignoreDirs: app.config.tickets.ignoreDirs,
+    });
+    process.stdout.write(`${JSON.stringify({ appDir: app.appDir, epics }, null, 2)}\n`);
+    return;
+  }
+
+  if (subcmd === "validate") {
+    if (!flags.app || !flags.spec) {
+      throw new Error("validate requires both --app <dir> and --spec <dir>");
+    }
+    const app = loadAppConfig(flags.app, flags["app-config"]);
+    const spec = loadSpecConfig(flags.spec, flags["spec-config"]);
+    assertDisjointDirectories(app.appDir, spec.specDir);
+    const sbx = makeSbxDriver();
+    const detectedTemplate = sbx.detectTemplate(app.config.sandbox.template);
+    const hintCount = collectAllowedSpecHints(spec.specDir).size;
+    const epics = discoverEpics(app.appDir, {
+      ticketsDir: app.config.tickets.dir,
+      specsDir: app.config.tickets.specsDir,
+      ignoreDirs: app.config.tickets.ignoreDirs,
+    });
+    process.stdout.write(
+      `${JSON.stringify(
+        {
+          ok: true,
+          appDir: app.appDir,
+          appConfigPath: app.configPath,
+          specDir: spec.specDir,
+          specConfigPath: spec.configPath,
+          resolvedTemplate: detectedTemplate ?? "sbx/antigravity:latest",
+          serverMode: app.config.server.mode,
+          serverUrl: app.config.server.url,
+          passingScore: spec.config.passingScore,
+          maxOuterAttempts: spec.config.maxOuterAttempts,
+          detectedVerbatimHintTags: hintCount,
+          discoveredEpics: epics.map((e) => ({
+            id: e.id,
+            slug: e.slug,
+            status: e.status,
+            tickets: `${e.completedTickets}/${e.tickets.length} done`,
+            waves: e.waves,
+          })),
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    return;
+  }
+
+  if (subcmd === "run") {
+    if (!flags.app || !flags.spec) {
+      throw new Error("run requires both --app <dir> and --spec <dir>");
+    }
+    const taskText = flags["task-file"]
+      ? readFileSync(resolve(flags["task-file"]), "utf8")
+      : flags.task;
+
+    const summary = await runLocalLoop({
+      appDir: flags.app,
+      specDir: flags.spec,
+      appConfigPath: flags["app-config"],
+      specConfigPath: flags["spec-config"],
+      epicSelector: flags.epic,
+      allEpics: Boolean(flags["all-epics"]),
+      taskText,
+      targetOverride: flags.target,
+      runsRootDir: flags["runs-dir"]
+        ? resolve(flags["runs-dir"])
+        : resolve(REPO_ROOT, ".runs"),
+      runId: flags["run-id"],
+      model: flags.model,
+      effort: flags.effort,
+      keepSandboxes: Boolean(flags["keep-sandboxes"]),
+    });
+
+    process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
+    process.exit(summary.passed ? 0 : 1);
+  }
+
+  throw new Error(
+    `Unknown subcommand "${subcmd}" (expected run, epics, validate, or setup)`,
+  );
+}
+
+main().catch((err) => {
+  process.stderr.write(`[local-loop] ERROR: ${err.message}\n`);
+  process.exit(1);
+});

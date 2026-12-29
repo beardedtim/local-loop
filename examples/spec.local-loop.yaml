@@ -1,0 +1,15 @@
+kind: spec
+passingScore: 1.0
+maxOuterAttempts: 3
+enforceVerbatimHints: true
+
+sandbox:
+  judgeNetwork: locked
+
+browserMcp:
+  enabled: true
+  name: playwright
+
+judge:
+  promptFile: JUDGE.md
+  defaultTarget: all files in scenarios/

@@ -1,0 +1,67 @@
+kind: app
+
+tickets:
+  dir: .tickets
+  specsDir: .specs
+  ignoreDirs:
+    - templates
+
+sandbox:
+  bootstrapCommand: pnpm install --offline || pnpm install
+  refinerNetwork: docs
+  coderNetwork: docs
+  judgeServerNetwork: balanced
+
+refiner:
+  enabled: true
+  contextFiles:
+    - AGENTS.md
+    - .docs/ARCHITECTURE.md
+    - .docs/adr
+    - .docs/GLOSSARY.md
+    - .docs/CODING_GUIDELINES.md
+    - .docs/TESTING_GUIDELINES.md
+
+innerLoop:
+  maxIterations: 3
+  coderVerifyCommand: task verify:fast
+  gateCommand: task verify:fast
+  reviewers:
+    adversarial:
+      enabled: true
+      contextFiles:
+        - AGENTS.md
+        - .docs/TESTING_GUIDELINES.md
+        - .docs/GLOSSARY.md
+    architecture:
+      enabled: true
+      contextFiles:
+        - AGENTS.md
+        - .docs/ARCHITECTURE.md
+        - .docs/adr
+        - .docs/CODING_GUIDELINES.md
+        - .docs/GLOSSARY.md
+        - .docs/GIT_WORKFLOW.md
+
+server:
+  mode: judge-sbx
+  url: http://127.0.0.1:5173
+  setupCommand: >-
+    (pnpm install --offline || pnpm install) &&
+    pnpm build &&
+    docker compose up -d --wait
+  startCommand: >-
+    HOST=127.0.0.1 PORT=4173 DATABASE_URL=postgresql://tulant:tulant@127.0.0.1:5432/tulant
+    node services/api/dist/server.js &
+    API_PROXY_TARGET=http://127.0.0.1:4173
+    pnpm --filter @tulant/app-web exec vite preview --host 127.0.0.1 --port 5173 --strictPort
+  readyUrls:
+    - http://127.0.0.1:4173/health
+    - http://127.0.0.1:5173/
+  readyTimeoutSeconds: 120
+  teardownCommand: docker compose down -v
+
+delivery:
+  baseBranch: HEAD
+  branchPrefix: local-loop/
+  landOnPass: branch
